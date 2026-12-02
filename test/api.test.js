@@ -1,0 +1,106 @@
+import { test, before, after } from "node:test";
+import assert from "node:assert/strict";
+import { startFixture } from "../fixtures/http.js";
+let lab;
+before(async () => {
+  lab = await startFixture();
+  console.log(`Integration transport: ${lab.transport}`);
+});
+after(async () => { if (lab) await lab.close(); });
+
+test("health endpoint is available", async () => {
+  const res = await lab.request("/health");
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { status: "ok" });
+});
+test("public books are available", async () => {
+  const res = await lab.request("/api/books");
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).length, 3);
+});
+test("owner receives their own order", async () => {
+  const res = await lab.request("/api/orders/5001", "alice");
+  assert.equal(res.status, 200);
+  const aliceOrder = await res.json();
+  assert.equal(String(aliceOrder.id), "5001");
+  assert.equal(aliceOrder.ownerId, "alice");
+
+  const bobRes = await lab.request("/api/orders/5002", "bob");
+  assert.equal(bobRes.status, 200);
+  const bobOrder = await bobRes.json();
+  assert.equal(String(bobOrder.id), "5002");
+  assert.equal(bobOrder.ownerId, "bob");
+
+  const adminFirst = await lab.request("/api/orders/5001", "admin");
+  assert.equal(adminFirst.status, 200);
+  assert.equal(String((await adminFirst.json()).id), "5001");
+
+  const adminSecond = await lab.request("/api/orders/5002", "admin");
+  assert.equal(adminSecond.status, 200);
+  assert.equal(String((await adminSecond.json()).id), "5002")
+});
+test("missing and invalid identities are denied", async () => {
+  const missing = await lab.request("/api/orders/5001");
+  const invalid = await lab.request("/api/orders/5001", "unknown");
+
+  assert.equal(missing.status, 401);
+  assert.deepEqual(await missing.json(), { error: "authentication required" });
+
+  assert.equal(invalid.status, 401);
+  assert.deepEqual(await invalid.json(), { error: "authentication required" });
+});
+test("disallowed order access returns no protected record", async () => {
+  const res = await lab.request("/api/orders/5002", "alice");
+
+  assert.equal(res.status, 403);
+  assert.deepEqual(await res.json(), { error: "forbidden" });
+});
+test("administrator policy is enforced", async () => {
+  const allowed = await lab.request("/api/admin/summary", "admin");
+  const denied = await lab.request("/api/admin/summary", "bob");
+  
+  assert.equal(allowed.status, 200);
+  assert.deepEqual(await allowed.json(), { orderCount: 3 });
+
+  assert.equal(denied.status, 403);
+  assert.deepEqual(await denied.json(), { error: "forbidden" });
+});
+
+test("invalid search is rejected; normal search succeeds", async () => {
+  const invalid = await lab.request("/api/search?q=");
+  assert.equal(invalid.status, 400);
+  assert.deepEqual(await invalid.json(), { error: "invalid search" });
+
+  const valid = await lab.request("/api/search?q=Security");
+  assert.equal(valid.status, 200);
+  const results = await valid.json();
+  assert.equal(results.length, 1);
+
+  const missingQ = await lab.request("/api/search");
+  assert.equal(missingQ.status, 400);
+  assert.deepEqual(await missingQ.json(), { error: "invalid search" });
+
+  const repeatedQ = await lab.request("/api/search?q=Security&q=Books");
+  assert.equal(repeatedQ.status, 400);
+  assert.deepEqual(await repeatedQ.json(), { error: "invalid search" });
+
+  const tooLongQ = await lab.request(`/api/search?q=${"a".repeat(81)}`);
+  assert.equal(tooLongQ.status, 400);
+  assert.deepEqual(await tooLongQ.json(), { error: "invalid search" });
+});
+test("unknown resource returns a controlled error", async () => {
+  const res = await lab.request("/api/orders/9999", "alice");
+  
+  assert.equal(res.status, 404);
+  assert.deepEqual(await res.json(), { error: "not found" });
+});
+test("internal errors do not disclose implementation details", async () => {
+  const broken = await startFixture({ listBooks: () => { throw new Error("fixture internal detail"); } });
+  try {
+    const res = await broken.request("/api/books");
+    assert.equal(res.status, 500);
+    const body = await res.json();
+    assert.deepEqual(body, { error: "internal error" });
+    assert.equal(JSON.stringify(body).includes("fixture internal detail"), false);
+  } finally { await broken.close(); }
+});
